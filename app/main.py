@@ -160,7 +160,7 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
         """Tells the console whether this is the public demo. The key is published only in demo mode."""
         if not settings.demo_mode:
             return {"demo": False}
-        return {"demo": True, "key": settings.demo_key, "firm": DEMO_FIRM["name"],
+        return {"demo": True, "key": settings.demo_key, "firm": DEMO_FIRM["name"], "llm": llm.provider,
                 "conflict_list": [name for name, _role, _ref in DEMO_FIRM["parties"]]}
 
     @app.get("/v1/integrations")
