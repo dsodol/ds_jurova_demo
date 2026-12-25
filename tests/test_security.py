@@ -166,3 +166,101 @@ def test_prod_refuses_plaintext_crm_url():
     with pytest.raises(ValueError, match="https"):
         Settings(env="prod", llm_provider="anthropic", crm_provider="clio", crm_base_url="http://crm.internal")
     Settings(env="prod", llm_provider="anthropic", crm_provider="clio", crm_base_url="https://crm.example")
+
+
+# ---- response headers and the console's content security policy ----
+
+def test_security_headers_on_every_response(env):
+    for path in ("/healthz", "/", "/static/app.js", "/v1/intakes"):
+        headers = env.client.get(path).headers
+        assert headers["x-content-type-options"] == "nosniff", path
+        assert headers["x-frame-options"] == "DENY", path
+        assert headers["referrer-policy"] == "no-referrer", path
+
+
+def test_console_runs_under_a_policy_that_forbids_inline_script(env):
+    page = env.client.get("/")
+    csp = page.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "unsafe-inline' " not in csp.split("script-src")[1].split(";")[0]
+    assert "frame-ancestors 'none'" in csp
+    html = page.text
+    assert html.count("<script") == 1 and '<script src="/static/app.js"></script>' in html
+    assert " onclick=" not in html and "javascript:" not in html
+    assert env.client.get("/static/app.js").status_code == 200
+
+
+# ---- lawyer feedback ----
+
+def test_feedback_is_recorded_audited_and_exported_as_eval_cases(env):
+    intake = submit(env)
+    path = f"/v1/intakes/{intake['id']}/feedback"
+    assert env.call("POST", path, json={"verdict": "correct"}).status_code == 201
+    assert env.call("POST", path, json={"verdict": "incorrect"}).status_code == 422  # must say what was wrong
+    assert env.call("POST", path, json={"verdict": "incorrect", "field": "urgency", "expected": "medium",
+                                        "note": "Client has surgery booked next month."}).status_code == 201
+    assert len(env.call("GET", path).json()["items"]) == 2
+    export = env.call("GET", "/v1/feedback/eval-cases", key="a_admin").json()
+    assert (export["total_feedback"], export["correct"]) == (2, 1)
+    (case,) = export["cases"]
+    assert case["expect"] == {"urgency": "medium"} and case["text"] == intake["text"]
+    actions = [i["action"] for i in env.call("GET", "/v1/audit", key="a_admin").json()["items"]]
+    assert actions.count("feedback.recorded") == 2 and "feedback.exported" in actions
+
+
+def test_feedback_is_tenant_scoped_and_export_is_admin_only(env):
+    intake = submit(env)
+    path = f"/v1/intakes/{intake['id']}/feedback"
+    env.call("POST", path, json={"verdict": "incorrect", "field": "urgency", "expected": "high"})
+    assert env.call("POST", path, key="b_staff", json={"verdict": "correct"}).status_code == 404
+    assert env.call("GET", path, key="b_staff").status_code == 404
+    assert env.call("GET", "/v1/feedback/eval-cases", key="b_admin").json()["cases"] == []
+    assert env.call("GET", "/v1/feedback/eval-cases").status_code == 403
+    assert env.call("POST", path, key="a_intake", json={"verdict": "correct"}).status_code == 403
+
+
+# ---- spend cap for a paid model ----
+
+def test_daily_model_budget_caps_paid_runs_but_not_the_mock(tmp_path):
+    (tmp_path / "paid").mkdir(), (tmp_path / "free").mkdir()
+    paid = make_env(tmp_path / "paid", llm_daily_intake_budget=2)
+    paid.llm.provider = "paid-model"  # anything that is not the free stand-in
+    body = {"json": {"text": "I need help with a lease dispute with my landlord."}}
+    results = [paid.call("POST", "/v1/intakes", **body).json() for _ in range(3)]
+    assert [r["result"] is not None for r in results] == [True, True, False]
+    # Over budget: the lead is kept and routed to a person, just not analysed.
+    assert results[2]["status"] == "needs_human_review" and "budget" in results[2]["failure"]
+    assert paid.call("POST", f"/v1/intakes/{results[2]['id']}/rerun").status_code == 429
+    free = make_env(tmp_path / "free", llm_daily_intake_budget=2)
+    assert [free.call("POST", "/v1/intakes", **body).status_code for _ in range(3)] == [201, 201, 201]
+    paid.conn.close(), free.conn.close()
+
+
+# ---- races ----
+
+def test_simultaneous_decisions_produce_exactly_one_outcome(crm_env):
+    """Regression: eight approve/reject requests at once used to yield two 200s or a 500."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for _ in range(4):
+        intake = submit(crm_env)
+        path = f"/v1/intakes/{intake['id']}/decision"
+
+        def decide(i):
+            return crm_env.call("POST", path, json={"decision": "approve" if i % 2 == 0 else "reject", "note": "x"}).status_code
+
+        with ThreadPoolExecutor(8) as pool:
+            codes = sorted(pool.map(decide, range(8)))
+        assert codes == [200] + [409] * 7, codes
+    actions = [i["action"] for i in crm_env.call("GET", "/v1/audit", key="a_admin").json()["items"]]
+    assert actions.count("intake.approved") + actions.count("intake.rejected") == 4
+    assert len(crm_env.crm_state["contacts"]) == actions.count("intake.approved")
+
+
+def test_a_late_workflow_run_cannot_overwrite_a_decision(env):
+    from app import db
+
+    intake = submit(env)
+    env.call("POST", f"/v1/intakes/{intake['id']}/decision", json={"decision": "reject", "note": "dup"})
+    repo = db.Repo(env.conn, env.tenant_a)
+    assert repo.update_intake(intake["id"], only_if_undecided=True, status="qualified") is False
+    assert env.call("GET", f"/v1/intakes/{intake['id']}").json()["status"] == "rejected"

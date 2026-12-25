@@ -198,7 +198,7 @@ def test_registry_lookup_appears_in_result_and_trace(tmp_path, web):
     (lookup,) = intake["result"]["entity_lookups"]
     assert lookup["query"] == "Shopify Inc" and lookup["matches"][0]["legal_name"] == "SHOPIFY INC."
     assert intake["status"] == "qualified"
-    assert trace_steps(env, intake["id"])["registry_lookup"]["status"] == "ok"
+    assert trace_steps(env, intake["id"])["tool:lookup_company_registry"]["status"] == "ok"
     env.conn.close()
 
 
@@ -232,7 +232,8 @@ def test_public_api_outage_degrades_without_failing_the_intake(tmp_path, web):
     assert "Nager.Date" in result["limitation"]["calendar_error"]
     assert "GLEIF" in result["entity_lookups"][0]["error"]
     steps = trace_steps(env, intake["id"])
-    assert steps["deadline_calendar"]["status"] == "error" and steps["registry_lookup"]["status"] == "error"
+    assert steps["deadline_calendar"]["status"] == "error"
+    assert steps["tool:lookup_company_registry"]["status"] == "error"
     env.conn.close()
 
 

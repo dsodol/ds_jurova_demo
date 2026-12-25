@@ -35,6 +35,9 @@ def _score(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+similarity = _score
+
+
 def find_conflicts(extraction: Extraction, parties: list,
                    registered_names: list[str] | None = None) -> list[ConflictHit]:
     """Compare names in the intake with the firm's conflict list.

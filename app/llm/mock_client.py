@@ -16,18 +16,21 @@ import json
 import re
 from datetime import datetime
 
-from .base import LLMError
+from .base import AgentTurn, LLMError, ToolCall
 
 AREA_KEYWORDS: dict[str, list[str]] = {
     "personal_injury": [r"accident", r"injur", r"hit by", r"slip", r"fell\b", r"whiplash", r"collision",
-                        r"rear-ended"],
+                        r"rear-ended", r"crash", r"hurt\b", r"other driver"],
     "employment": [r"fired", r"terminated", r"dismiss", r"severance", r"employer", r"laid off", r"overtime",
-                   r"harass", r"employment", r"job offer"],
-    "family": [r"divorce", r"custody", r"separation", r"child support", r"spousal", r"ex-husband", r"ex-wife"],
+                   r"harass", r"employment", r"job offer", r"boss\b", r"wages", r"paid me", r"employee", r"workplace",
+                   r"wrongful"],
+    "family": [r"divorce", r"custody", r"separation", r"child support", r"spousal", r"ex-husband", r"ex-wife",
+               r"marriage", r"common-law"],
     "immigration": [r"visa", r"permanent residence", r"refugee", r"work permit", r"deport", r"immigration",
                     r"sponsorship"],
-    "real_estate": [r"landlord", r"tenant", r"lease", r"evict", r"closing date", r"mortgage", r"real estate"],
-    "criminal": [r"arrested", r"charged", r"criminal", r"bail", r"impaired", r"police"],
+    "real_estate": [r"landlord", r"tenant", r"lease", r"evict", r"closing date", r"mortgage", r"real estate",
+                    r"\brent\b", r"condo", r"buying a house", r"selling (?:my|our) house"],
+    "criminal": [r"arrested", r"charged", r"criminal", r"bail", r"impaired", r"police", r"charges"],
     "wills_estates": [r"my will\b", r"a will\b", r"(?<!real )estate", r"executor", r"probate", r"inheritance",
                       r"power of attorney"],
     "business": [r"incorporat", r"shareholder", r"breach of contract", r"partnership", r"invoice"],
@@ -99,6 +102,51 @@ class MockLLM:
         if fault == "fenced":
             return f"Here you go:\n```json\n{body}\n```\nLet me know if you need anything else."
         return body
+
+    def agent_turn(self, *, task: str, system: str, transcript: list[dict], tools: list[dict],
+                   max_tokens: int = 1024) -> AgentTurn:
+        """Scripted investigator: look up each organisation, search the conflict list, then answer.
+
+        Extra faults: "loop" (never stops calling tools), "person_lookup" (tries to send a
+        person's name to the registry), "invented_name" (proposes a name it never saw).
+        """
+        from ..workflow.enrichment import looks_like_organisation
+
+        self.calls.append(task)
+        fault = self.faults[task].pop(0) if self.faults.get(task) else None
+        if fault == "timeout":
+            raise LLMError("simulated provider timeout")
+        if fault == "malformed":
+            return AgentTurn(text="I think we are done here")
+        ctx = json.loads(_between("context", transcript[0]["text"]) or "{}")
+        offered = {t["name"] for t in tools}
+        asked = {(c.name, c.input.get("name")) for item in transcript if item["role"] == "assistant"
+                 for c in item.get("tool_calls", [])}
+        n = len(asked)
+        if fault == "loop":
+            self.faults.setdefault(task, []).insert(0, "loop")
+            return AgentTurn(tool_calls=[ToolCall(f"call_{n + i}", "search_conflict_list", {"name": f"guess {n + i}"})
+                                         for i in range(3)])
+        if fault == "person_lookup":
+            return AgentTurn(tool_calls=[ToolCall(f"call_{n}", "lookup_company_registry",
+                                                  {"name": ctx.get("client_name") or "Jane Doe"})])
+        parties = ctx.get("opposing_parties") or []
+        wanted = [("lookup_company_registry", p) for p in parties
+                  if "lookup_company_registry" in offered and looks_like_organisation(p)]
+        wanted += [("search_conflict_list", p) for p in parties]
+        todo = [w for w in wanted if w not in asked]
+        if todo:
+            return AgentTurn(text="Checking the named parties.",
+                             tool_calls=[ToolCall(f"call_{n + i}", name, {"name": party})
+                                         for i, (name, party) in enumerate(todo)])
+        registered = []
+        for item in transcript:
+            if item["role"] == "tool" and item["name"] == "lookup_company_registry" and not item["is_error"]:
+                registered += [m["legal_name"] for m in json.loads(item["content"])]
+        names = ["Completely Invented Holdings Ltd"] if fault == "invented_name" else registered
+        notes = (f"Checked {len(parties)} named part{'y' if len(parties) == 1 else 'ies'} against the conflict "
+                 f"list" + (f" and found {len(registered)} registered legal name(s)." if registered else "."))
+        return AgentTurn(text=json.dumps({"additional_names": names[:5], "notes": notes}))
 
     def _extract(self, text: str, ctx: dict) -> dict:
         name = _NAME.search(text)

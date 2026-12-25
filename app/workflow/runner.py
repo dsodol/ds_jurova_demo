@@ -1,5 +1,7 @@
-"""The intake workflow: extract -> classify -> conflict check -> triage -> draft -> decide.
+"""The intake workflow: extract -> classify -> investigate -> conflict check -> triage -> draft -> decide.
 
+"investigate" is a bounded tool-using agent (see agent.py); every other LLM step is a single
+schema-checked call.
 Two optional enrichment steps call public APIs: a registry lookup for
 organisations on the other side (before the conflict check) and a
 business-day check on the limitation estimate (after triage).
@@ -23,9 +25,11 @@ from ..config import Settings
 from ..db import Repo
 from ..llm.base import LLMClient, LLMError
 from ..llm.prompts import PROMPT_VERSION, SYSTEM, build_user
-from ..schemas import Classification, Draft, Extraction, IntakeResult, Triage, Urgency
+from ..schemas import (Classification, Draft, Extraction, IntakeResult, InvestigationSummary, Triage,
+                       Urgency)
 from ..security import redact
 from . import rules
+from .agent import Investigator
 from .enrichment import Enrichment
 
 log = logging.getLogger("intakeflow.workflow")
@@ -119,7 +123,22 @@ class WorkflowRunner:
             ctx["classification"] = classification.model_dump(mode="json")
 
             lookups = []
-            if self.enrichment and self.enrichment.registry:
+            extra_names: list[str] = []
+            investigation = None
+            parties = self.repo.list_parties()
+            if self.settings.agent_enabled:
+                found = Investigator(
+                    self.llm, parties, self.enrichment,
+                    trace=lambda step, attempt, status, prompt, output, error, started:
+                        self._trace(run_id, step, attempt, status, prompt, output, error, started),
+                ).run(text, extraction)
+                investigation = InvestigationSummary(
+                    status=found.status, turns=found.turns, tool_calls=found.tool_calls,
+                    additional_names=found.additional_names, notes=found.notes)
+                lookups, extra_names = found.lookups, found.additional_names
+            if (self.enrichment and self.enrichment.registry
+                    and (investigation is None or investigation.status == "failed")):
+                # No agent, or the agent failed: fall back to the fixed lookup of each named organisation.
                 started = time.perf_counter()
                 lookups = self.enrichment.entity_lookups(extraction.opposing_parties)
                 failed = [l.error for l in lookups if l.error]
@@ -129,8 +148,8 @@ class WorkflowRunner:
                             "; ".join(failed) or None, started)
 
             started = time.perf_counter()
-            registered = [m.legal_name for l in lookups for m in l.matches]
-            conflicts = rules.find_conflicts(extraction, self.repo.list_parties(), registered)
+            registered = [m.legal_name for l in lookups for m in l.matches] + extra_names
+            conflicts = rules.find_conflicts(extraction, parties, registered)
             self._trace(run_id, "conflict_check", 1, "ok", None,
                         json.dumps({"hits": len(conflicts)}), None, started)
 
@@ -157,17 +176,18 @@ class WorkflowRunner:
             disposition, reasons = rules.decide(tenant["accepted_areas"], classification, conflicts,
                                                 extraction, self.settings.low_confidence_threshold)
             result = IntakeResult(extraction=extraction, classification=classification,
-                                  entity_lookups=lookups, conflicts=conflicts,
+                                  investigation=investigation, entity_lookups=lookups, conflicts=conflicts,
                                   triage=triage, limitation=limitation, draft=draft,
                                   disposition=disposition, disposition_reasons=reasons)
         except StepFailed as exc:
             log.warning("workflow failed run=%s step=%s reason=%s", run_id, exc.step, redact(exc.reason))
             self.repo.finish_run(run_id, "failed", redact(str(exc)))
-            self.repo.update_intake(intake_id, status="needs_human_review",
+            self.repo.update_intake(intake_id, only_if_undecided=True, status="needs_human_review",
                                     failure=f"automation failed at step '{exc.step}'; see trace {run_id}")
             return None
         self.repo.finish_run(run_id, "ok")
-        self.repo.update_intake(intake_id, status=disposition, result_json=result.model_dump_json(), failure=None)
+        self.repo.update_intake(intake_id, only_if_undecided=True, status=disposition,
+                                result_json=result.model_dump_json(), failure=None)
         return result
 
 

@@ -13,9 +13,11 @@ from app.workflow import rules
 from .conftest import TODAY, submit
 
 
-def steps(env, intake_id):
+def steps(env, intake_id, agent=False):
+    """Trace of the last run. The investigator's own steps are covered in test_agent.py."""
     runs = env.call("GET", f"/v1/intakes/{intake_id}/trace").json()["runs"]
-    return [(s["step"], s["attempt"], s["status"]) for s in runs[-1]["steps"]]
+    return [(s["step"], s["attempt"], s["status"]) for s in runs[-1]["steps"]
+            if agent or not (s["step"] == "investigate" or s["step"].startswith("tool:"))]
 
 
 def test_happy_path_produces_qualified_result(env):

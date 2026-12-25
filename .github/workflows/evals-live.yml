@@ -1,0 +1,38 @@
+# Runs the labelled eval cases against the real model. Manual trigger only, because it spends money.
+#
+# Setup, once: repository Settings -> Secrets and variables -> Actions -> New repository secret,
+# name ANTHROPIC_API_KEY. The key stays in GitHub; it is never committed or printed.
+# Then: Actions -> "evals (live model)" -> Run workflow. The score appears in the run summary.
+name: evals (live model)
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model ID
+        default: claude-sonnet-5-6
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run evals against the live model
+        shell: bash  # explicit bash enables pipefail, so a crashed eval run fails the job
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then echo "Add the ANTHROPIC_API_KEY repository secret first." >&2; exit 1; fi
+          python -m evals.run_evals --provider anthropic --model "${{ inputs.model }}" --threshold 0 | tee report.json
+          {
+            echo "## Live eval: ${{ inputs.model }}"
+            python -c "import json; r=json.load(open('report.json')); print(f\"**{r['passed']} of {r['checks']} checks passed ({r['accuracy']:.0%})**\n\"); [print(f\"- {f['case']}: {f['field']} expected {f['want']!r}, got {f['got']!r}\") for f in r['failures']]"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-report
+          path: report.json

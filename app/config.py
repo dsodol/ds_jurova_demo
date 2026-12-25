@@ -18,6 +18,8 @@ class Settings:
     outbox_max_attempts: int = 5
     low_confidence_threshold: float = 0.6
     rate_limit_per_minute: int = 30
+    agent_enabled: bool = True  # the investigator: a bounded tool-using agent before the conflict check
+    llm_daily_intake_budget: int = 0  # cap on workflow runs per UTC day on a paid model (0 = no cap)
     enrichment_enabled: bool = True  # public-API lookups (Nager.Date, GLEIF)
     demo_mode: bool = False  # public demo: seeded firm, published key, built-in mock CRM
     demo_key: str = "ifk_public_demo_key"
@@ -49,6 +51,8 @@ class Settings:
             outbox_max_attempts=int(e("OUTBOX_MAX_ATTEMPTS", "5")),
             low_confidence_threshold=float(e("LOW_CONFIDENCE_THRESHOLD", "0.6")),
             rate_limit_per_minute=int(e("RATE_LIMIT_PER_MINUTE", "30")),
+            agent_enabled=e("AGENT", "on").lower() not in {"off", "0", "false"},
+            llm_daily_intake_budget=int(e("LLM_DAILY_INTAKE_BUDGET", "0")),
             enrichment_enabled=e("ENRICHMENT", "on").lower() not in {"off", "0", "false"},
             demo_mode=e("DEMO_MODE", "0").lower() in {"1", "on", "true"},
             demo_key=e("DEMO_KEY", "ifk_public_demo_key"),

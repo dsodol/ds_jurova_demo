@@ -6,12 +6,13 @@ import logging
 import sqlite3
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import __version__, audit, db
 from .config import Settings
@@ -19,7 +20,7 @@ from .integrations import CRMAdapter, build_crm
 from .integrations.outbox import deliver_pending
 from .llm import LLMClient, build_llm
 from .rate_limit import RateLimiter
-from .schemas import Decision, IntakeCreate, PartyIn
+from .schemas import Decision, FeedbackIn, IntakeCreate, PartyIn
 from .security import Principal, hash_key
 from .workflow import WorkflowRunner
 from .workflow.enrichment import Enrichment, build_enrichment
@@ -28,6 +29,10 @@ from .workflow.rules import normalize_name
 log = logging.getLogger("intakeflow.http")
 STATIC = Path(__file__).parent / "static"
 FINAL = {"approved", "rejected"}
+EVAL_FIELDS = {"practice_area", "urgency", "disposition", "client_name"}
+# The console loads only its own script and styles and talks only to this origin.
+CONSOLE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+               "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 _DEFAULT = object()
 DEMO_FIRM = {
     "name": "Harbour & Finch LLP (demo firm, fictional)",
@@ -108,7 +113,22 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
             "ms": int((time.perf_counter() - started) * 1000), "env": settings.env,
         }))
         response.headers["X-Request-ID"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if settings.env not in {"dev", "test"}:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
         return response
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    def over_llm_budget(conn: sqlite3.Connection) -> bool:
+        """Spend cap for deployments that run a paid model, such as a public demo with a real key."""
+        if settings.llm_daily_intake_budget <= 0 or llm.provider == "mock":
+            return False
+        midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        used = db.count_runs_since(conn, midnight.isoformat(timespec="seconds"))
+        return used >= settings.llm_daily_intake_budget
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         conn = db.connect(settings.database_path)
@@ -153,7 +173,8 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
 
     @app.get("/", include_in_schema=False)
     def ui():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+        return FileResponse(STATIC / "index.html", headers={
+            "Cache-Control": "no-cache", "Content-Security-Policy": CONSOLE_CSP})
 
     @app.get("/v1/demo")
     def demo():
@@ -182,7 +203,12 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
         contact = {"name": body.contact_name, "email": body.contact_email, "phone": body.contact_phone}
         intake_id = repo.create_intake(body.text, contact)
         audit.append(conn, p.tenant_id, p.actor, "intake.created", intake_id)
-        runner(repo).run(intake_id)
+        if over_llm_budget(conn):
+            # Keep the lead, skip the paid analysis, and put it in front of a person.
+            repo.update_intake(intake_id, status="needs_human_review",
+                               failure="not analysed: today's model budget for this deployment is used up")
+        else:
+            runner(repo).run(intake_id)
         row = repo.get_intake(intake_id)
         audit.append(conn, p.tenant_id, "system:workflow", "intake.processed", intake_id, {"status": row["status"]})
         if p.role == "intake":
@@ -221,6 +247,8 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
         repo = db.Repo(conn, p.tenant_id)
         if _get_or_404(repo, intake_id)["status"] in FINAL:
             raise HTTPException(409, "intake already decided")
+        if over_llm_budget(conn):
+            raise HTTPException(429, "today's model budget for this deployment is used up; try again tomorrow")
         audit.append(conn, p.tenant_id, p.actor, "intake.rerun", intake_id)
         runner(repo).run(intake_id)
         return _intake_view(repo.get_intake(intake_id))
@@ -230,36 +258,75 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
                p: Principal = Depends(require("staff", "admin")),
                conn: sqlite3.Connection = Depends(get_conn)):
         repo = db.Repo(conn, p.tenant_id)
-        row = _get_or_404(repo, intake_id)
-        if row["status"] in FINAL:
-            raise HTTPException(409, f"intake already {row['status']}")
-        if body.decision == "approve":
-            if not row["result_json"]:
-                raise HTTPException(409, "no completed analysis to approve; rerun the workflow first")
-            if row["status"] == "needs_conflict_review" and (p.role != "admin" or not body.note.strip()):
-                raise HTTPException(403, "a possible conflict can only be cleared by an admin, with a note")
-            result = json.loads(row["result_json"])
-            payload = {
-                "intake_id": intake_id,
-                "client_name": result["extraction"]["client_name"],
-                "email": result["extraction"]["email"],
-                "phone": result["extraction"]["phone"],
-                "practice_area": result["classification"]["practice_area"],
-                "urgency": result["triage"]["urgency"],
-                "summary": result["draft"]["summary"],
-            }
-            with db.transaction(conn):  # status change, outbox row and audit entry commit together
+        # The whole decision runs under the write lock, and the status is read inside it. Reading it
+        # first and writing later let two simultaneous requests both pass the "already decided" check.
+        with db.transaction(conn):
+            row = _get_or_404(repo, intake_id)
+            if row["status"] in FINAL:
+                raise HTTPException(409, f"intake already {row['status']}")
+            if body.decision == "reject":
+                repo.update_intake(intake_id, status="rejected", decision_note=body.note)
+                audit.append(conn, p.tenant_id, p.actor, "intake.rejected", intake_id,
+                             {"previous_status": row["status"]})
+            else:
+                if not row["result_json"]:
+                    raise HTTPException(409, "no completed analysis to approve; rerun the workflow first")
+                if row["status"] == "needs_conflict_review" and (p.role != "admin" or not body.note.strip()):
+                    raise HTTPException(403, "a possible conflict can only be cleared by an admin, with a note")
+                result = json.loads(row["result_json"])
+                payload = {
+                    "intake_id": intake_id,
+                    "client_name": result["extraction"]["client_name"],
+                    "email": result["extraction"]["email"],
+                    "phone": result["extraction"]["phone"],
+                    "practice_area": result["classification"]["practice_area"],
+                    "urgency": result["triage"]["urgency"],
+                    "summary": result["draft"]["summary"],
+                }
+                # status change, outbox row and audit entry commit together
                 repo.update_intake(intake_id, status="approved", decision_note=body.note)
                 repo.enqueue_outbox(intake_id, payload)
                 audit.append(conn, p.tenant_id, p.actor, "intake.approved", intake_id,
                              {"previous_status": row["status"]})
+        if body.decision == "approve":
             background.add_task(run_delivery, p.tenant_id)
-        else:
-            with db.transaction(conn):
-                repo.update_intake(intake_id, status="rejected", decision_note=body.note)
-                audit.append(conn, p.tenant_id, p.actor, "intake.rejected", intake_id,
-                             {"previous_status": row["status"]})
         return _intake_view(repo.get_intake(intake_id))
+
+    # ---- lawyer feedback: the loop from review back into the eval set ----
+    @app.post("/v1/intakes/{intake_id}/feedback", status_code=201)
+    def add_feedback(intake_id: str, body: FeedbackIn, p: Principal = Depends(require("staff", "admin")),
+                     conn: sqlite3.Connection = Depends(get_conn)):
+        repo = db.Repo(conn, p.tenant_id)
+        _get_or_404(repo, intake_id)
+        if body.verdict == "incorrect" and not (body.field or body.note.strip()):
+            raise HTTPException(422, "say what was wrong: pick a field or add a note")
+        feedback_id = repo.add_feedback(intake_id, body.verdict, body.field, body.expected, body.note, p.actor)
+        audit.append(conn, p.tenant_id, p.actor, "feedback.recorded", intake_id,
+                     {"feedback_id": feedback_id, "verdict": body.verdict, "field": body.field})
+        return {"id": feedback_id}
+
+    @app.get("/v1/intakes/{intake_id}/feedback")
+    def intake_feedback(intake_id: str, p: Principal = Depends(require("staff", "admin")),
+                        conn: sqlite3.Connection = Depends(get_conn)):
+        repo = db.Repo(conn, p.tenant_id)
+        _get_or_404(repo, intake_id)
+        return {"items": [{k: r[k] for k in ("id", "verdict", "field", "expected", "note", "created_at")}
+                          for r in repo.list_feedback(intake_id)]}
+
+    @app.get("/v1/feedback/eval-cases")
+    def feedback_eval_cases(p: Principal = Depends(require("admin")),
+                            conn: sqlite3.Connection = Depends(get_conn)):
+        """Corrections in the format of evals/cases.jsonl, so a real miss becomes a regression case.
+
+        These contain client text. Anonymise before committing them to the repository.
+        """
+        rows = db.Repo(conn, p.tenant_id).list_feedback()
+        audit.append(conn, p.tenant_id, p.actor, "feedback.exported", "eval-cases", {"count": len(rows)})
+        return {"cases": [{"id": f"feedback-{r['id']}", "text": r["raw_text"], "expect": {r["field"]: r["expected"]},
+                           "note": r["note"]}
+                          for r in rows if r["verdict"] == "incorrect" and r["field"] in EVAL_FIELDS and r["expected"]],
+                "total_feedback": len(rows),
+                "correct": sum(1 for r in rows if r["verdict"] == "correct")}
 
     # ---- admin ----
     @app.post("/v1/parties", status_code=201)

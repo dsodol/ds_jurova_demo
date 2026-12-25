@@ -35,3 +35,17 @@ The CRM ended up with one contact and one matter only because the adapter sends 
 **Diagnosis.** The page showed the intake header followed by a comma-separated list of `[object ...]` strings. The new `analysis()` function returns an array of elements, and that array was passed as one argument to `replaceChildren`, which stringifies anything that is not a node. The `el()` helper flattened only one level, and this call did not go through it at all.
 
 **Fix.** One `clean()` helper flattens to any depth and drops empty values; both `el()` and the detail panel use it. The browser walkthrough now runs all five samples and asserts on the rendered routing line for each.
+
+## 4. One intake could be both approved and rejected
+
+**Found by:** an adversarial pass that fired eight approve and reject requests at the same intake at the same moment, against a running server.
+
+**Symptom.** Across six intakes, 48 requests returned twelve 200s where six were expected, plus two 500s. Each intake had been "decided" twice.
+
+**Diagnosis.** The server log showed `sqlite3.IntegrityError` on the outbox's unique idempotency key for the 500s: two approvals of one intake had both tried to enqueue a CRM delivery. The handler read the intake's status, checked "already decided?", and only then opened a transaction to write. Two requests could both read "qualified" before either wrote. Two approvals collided on the unique key and one crashed; an approval and a rejection did not collide at all, so the intake was approved, sent to the CRM, and then marked rejected.
+
+The sequential tests could not show this, and neither could the earlier 12-way parallel test, which approved twelve different intakes.
+
+**Fix.** `app/main.py`: the status is now read inside the same `BEGIN IMMEDIATE` transaction that writes the decision, so the check and the write are one step. Separately, the workflow's final write became conditional (`only_if_undecided`), so a rerun that finishes after a decision cannot overwrite it.
+
+**Regression tests.** `test_simultaneous_decisions_produce_exactly_one_outcome` fires eight decisions at once and requires exactly one 200 and seven 409s; it fails on the old handler. `test_a_late_workflow_run_cannot_overwrite_a_decision` covers the rerun case. The same race script against the fixed server: six 200s, forty-two 409s, no errors.

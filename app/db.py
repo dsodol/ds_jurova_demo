@@ -93,6 +93,17 @@ CREATE TABLE IF NOT EXISTS outbox(
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS feedback(
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  intake_id TEXT NOT NULL REFERENCES intakes(id),
+  verdict TEXT NOT NULL CHECK(verdict IN ('correct','incorrect')),
+  field TEXT,
+  expected TEXT,
+  note TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_log(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id TEXT NOT NULL,
@@ -195,6 +206,11 @@ def revoke_api_key(conn, tenant_id: str, key_id: str) -> bool:
     return cur.rowcount == 1
 
 
+def count_runs_since(conn, since_iso: str) -> int:
+    """Workflow runs across all tenants since a timestamp. Used only for the spend cap."""
+    return conn.execute("SELECT COUNT(*) FROM workflow_runs WHERE started_at>=?", (since_iso,)).fetchone()[0]
+
+
 # ---- tenant-scoped repository ----
 
 class Repo:
@@ -242,15 +258,19 @@ class Repo:
             (self.tenant_id, limit),
         ).fetchall()
 
-    def update_intake(self, intake_id: str, **fields: Any) -> None:
+    def update_intake(self, intake_id: str, only_if_undecided: bool = False, **fields: Any) -> bool:
+        """`only_if_undecided` makes the write a no-op once a lawyer has approved or rejected,
+        so a workflow run that finishes late cannot overwrite a decision."""
         bad = set(fields) - INTAKE_FIELDS
         if bad:
             raise ValueError(f"not updatable: {bad}")
         sets = ", ".join(f"{k}=?" for k in fields)
-        self.conn.execute(
-            f"UPDATE intakes SET {sets}, updated_at=? WHERE id=? AND tenant_id=?",
+        guard = " AND status NOT IN ('approved','rejected')" if only_if_undecided else ""
+        cur = self.conn.execute(
+            f"UPDATE intakes SET {sets}, updated_at=? WHERE id=? AND tenant_id=?{guard}",
             (*fields.values(), now_iso(), intake_id, self.tenant_id),
         )
+        return cur.rowcount == 1
 
     # workflow runs and traces
     def create_run(self, intake_id: str, provider: str, model: str, prompt_version: str) -> str:
@@ -291,6 +311,26 @@ class Repo:
             ).fetchall()
             out.append({**dict(run), "steps": [dict(s) for s in steps]})
         return out
+
+    # lawyer feedback on an analysis
+    def add_feedback(self, intake_id: str, verdict: str, field: str | None, expected: str | None,
+                     note: str, actor: str) -> str:
+        fid = new_id("fb")
+        self.conn.execute(
+            "INSERT INTO feedback(id,tenant_id,intake_id,verdict,field,expected,note,actor,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (fid, self.tenant_id, intake_id, verdict, field, expected, note, actor, now_iso()),
+        )
+        return fid
+
+    def list_feedback(self, intake_id: str | None = None) -> list[sqlite3.Row]:
+        sql = ("SELECT f.*, i.raw_text FROM feedback f JOIN intakes i ON i.id=f.intake_id AND i.tenant_id=f.tenant_id "
+               "WHERE f.tenant_id=?")
+        args: list = [self.tenant_id]
+        if intake_id:
+            sql += " AND f.intake_id=?"
+            args.append(intake_id)
+        return self.conn.execute(sql + " ORDER BY f.created_at DESC, f.rowid DESC", args).fetchall()
 
     # outbox
     def enqueue_outbox(self, intake_id: str, payload: dict) -> str:

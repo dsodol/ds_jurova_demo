@@ -1,5 +1,7 @@
 # IntakeFlow
 
+[![ci](https://github.com/dsodol/ds_jurova_demo/actions/workflows/ci.yml/badge.svg)](https://github.com/dsodol/ds_jurova_demo/actions/workflows/ci.yml)
+
 AI-assisted client intake for law firms. A prospective client's message goes through a multi-step LLM workflow, a lawyer reviews the result, and approved intakes are pushed to the firm's practice-management system.
 
 It is a small multi-tenant service: one deployment serves several firms, each with its own keys, conflict list, intakes and audit trail.
@@ -16,20 +18,38 @@ It is a small multi-tenant service: one deployment serves several firms, each wi
 client message
    │
    ▼
-1. extract          LLM   name, contact, opposing parties, incident date, jurisdiction
-2. classify         LLM   practice area + confidence
-3. registry lookup  API   GLEIF: is the organisation on the other side a registered legal entity?
-4. conflict check   code  fuzzy match against the firm's client and adverse-party list
-5. triage           LLM   urgency; then a code guard forces "high" near a limitation date
-6. deadline check   API   Nager.Date: does the limitation estimate fall on a weekend or public holiday?
-7. draft            LLM   summary and follow-up questions for the reviewing lawyer
-8. decide           code  qualified | needs_human_review | needs_conflict_review | refer_out
+1. extract          LLM    name, contact, opposing parties, incident date, jurisdiction
+2. classify         LLM    practice area + confidence
+3. investigate      agent  chooses tool calls: company registry (GLEIF API), the firm's conflict list
+4. conflict check   code   fuzzy match against the firm's client and adverse-party list
+5. triage           LLM    urgency; then a code guard forces "high" near a limitation date
+6. deadline check   API    Nager.Date: does the limitation estimate fall on a weekend or public holiday?
+7. draft            LLM    summary and follow-up questions for the reviewing lawyer
+8. decide           code   qualified | needs_human_review | needs_conflict_review | refer_out
    │
    ▼
 lawyer approves or rejects  ──approve──▶  outbox  ──▶  CRM (contact + matter)
 ```
 
 The split between "LLM" and "code" is the main design decision. The model proposes; deterministic rules decide anything the firm must be able to rely on. A model reply cannot clear a conflict, hide a limitation flag, or qualify an intake by itself.
+
+### The agent step
+
+Step 3 is a tool-using agent (`app/workflow/agent.py`), the one place where the model decides what to do next. A fixed pipeline cannot guess that the intake's "Borealis Freight" is the firm's client "Borealis Freight Systems Inc."; a model that can look names up and try spellings can. It has two tools: the public company registry and a search of the firm's conflict list.
+
+It is fenced in so it can run unattended:
+
+- At most 4 model turns and 6 tool calls. A runaway loop is cut off and the intake continues.
+- It can only add names to the conflict check. It cannot remove a name or clear a hit.
+- A name it proposes is kept only if that name appears in the intake or in a tool result, so an invented name cannot raise a false alarm.
+- The registry tool refuses names that do not look like organisations, even when the model asks, so a person's name cannot be sent to a third party.
+- If the agent fails, the fixed registry lookup runs instead. The intake never fails at this step.
+
+Each turn and each tool call is a row in the step trace. `tests/test_agent.py` covers every one of these limits.
+
+### Feedback from lawyers
+
+Under each analysis the console asks "Was this analysis right?". A lawyer can confirm it or say which field was wrong and what it should have been. `GET /v1/feedback/eval-cases` exports those corrections in the format of `evals/cases.jsonl`, so a real miss becomes a regression case before the prompt is changed.
 
 ## Integrations
 
@@ -89,6 +109,8 @@ python -m evals.run_evals --provider anthropic        # measure before trusting 
 | `POST /v1/intakes/{id}/decision` | staff, admin | Approve or reject. Clearing a conflict needs an admin and a note |
 | `POST /v1/parties` | admin | Add to the conflict list |
 | `GET /v1/outbox`, `POST /v1/outbox/flush` | admin | CRM delivery status; deliver due rows now |
+| `POST`, `GET /v1/intakes/{id}/feedback` | staff, admin | Record or read a lawyer's verdict on the analysis |
+| `GET /v1/feedback/eval-cases` | admin | Corrections exported as eval cases |
 | `GET /v1/audit` | admin | Audit entries plus a hash-chain integrity check |
 | `GET /v1/integrations` | staff, admin | Live status of the LLM, public APIs and CRM delivery |
 | `GET /v1/demo` | none | Whether this deployment is the public demo (and, only then, its published key) |
@@ -106,6 +128,9 @@ The `intake` role is for a public web form. It can submit, and receives only `{i
 | Client text tries to inject instructions | Delimiter tags are stripped from client text, the system prompt marks it as data, and outputs are schema-bound. Final routing is code |
 | Public API down, slow or changed shape | Timeout, one retry, then the step is traced as an error and the intake continues without that enrichment |
 | CRM down or rate limiting | Adapter retries 429/5xx; the outbox retries later with backoff, then dead-letters and writes an audit entry |
+| The agent loops, invents a name or asks for a person lookup | Cut off at its budget; ungrounded names dropped; the tool refuses. See "The agent step" |
+| Two people decide the same intake at once | The decision reads and writes the status under one write lock: exactly one wins, the rest get 409 |
+| Model budget used up (public deployment on a paid model) | The intake is stored and routed to a person without analysis; nothing is dropped |
 | Two delivery workers at once | Each outbox row is claimed with a compare-and-set before sending (see `docs/DEBUG_LOG.md`) |
 | Worker dies mid-delivery | The claim is a 5-minute lease; delivery is idempotent on the intake id |
 
@@ -117,14 +142,16 @@ Every run stores the provider, model and prompt version, and each step attempt s
 - **Keys.** 256-bit random API keys, stored as SHA-256 hashes, shown once, revocable. Three roles.
 - **PII.** Traces, error strings and logs are redacted (email, phone, SIN-shaped and card-shaped numbers). Access logs never contain bodies or credentials. Audit entries hold ids and statuses only.
 - **Audit log.** Append-only (database triggers reject UPDATE and DELETE) and hash-chained per tenant, so tampering by someone with database access is detectable.
-- **Config guards.** `APP_ENV=prod` refuses to start on the mock LLM or with a non-HTTPS CRM URL.
+- **Browser hardening.** The console runs under a content security policy with no inline script, cannot be framed, and renders all server data as text. Every response carries `nosniff`, `X-Frame-Options` and `Referrer-Policy`; HSTS outside dev.
+- **Spend cap.** `LLM_DAILY_INTAKE_BUDGET` limits analysed intakes per day on a paid model.
+- **Config guards.** `APP_ENV=prod` refuses to start on the mock LLM, in demo mode, or with a non-HTTPS CRM URL.
 
 `docs/SOC2_CONTROLS.md` maps these to SOC 2 criteria and lists what is still missing.
 
 ## Testing
 
 ```bash
-python -m pytest                 # 80 tests: workflow, failure injection, security, tenancy, public APIs, CRM delivery
+python -m pytest                 # 98 tests: workflow, agent limits, failure injection, security, tenancy, races, public APIs, CRM delivery
 python -m evals.run_evals        # 13 labelled cases, 39 field checks, gated in CI
 bash scripts/staging_check.sh    # boots app + mock CRM (failing its first 2 writes), runs the smoke test
 ```
@@ -133,6 +160,10 @@ What the two eval modes tell you:
 
 - **Mock provider** (CI default). The mock is keyword rules, so a pass shows that the pipeline, contracts, guards and routing work end to end. It says nothing about model quality.
 - **`--provider anthropic`.** Runs the same cases against the real model. This is the number that matters for prompt changes. It has not been run in this repository's history, because no API key was available when it was built; expect to tune prompts and add cases from real misses.
+
+To run it without a key on your machine: add `ANTHROPIC_API_KEY` as a repository secret, then run the "evals (live model)" workflow from the Actions tab. The score and every miss appear in the run summary.
+
+CI also builds the Docker image and runs the staging stack from `docker-compose.staging.yml` (app, outbox worker, mock CRM), then the smoke test against the containers.
 
 ## Deploying the public demo
 
@@ -154,6 +185,7 @@ Any host that runs a Docker image and sets `PORT` works the same way.
 ```
 app/main.py              HTTP API, auth, roles
 app/workflow/runner.py   step orchestration, validation, repair, tracing
+app/workflow/agent.py    the investigator: bounded tool-using agent
 app/workflow/rules.py    conflict check, limitation flag, final decision
 app/llm/                 provider interface, Anthropic client, mock, versioned prompts
 app/integrations/        public-API clients (GLEIF, Nager.Date), CRM adapter, mock CRM, outbox
@@ -163,13 +195,13 @@ app/audit.py             hash-chained audit log
 app/security.py          keys and redaction
 evals/                   labelled cases and the scorer
 tests/                   pytest suite
-docs/                    SOC 2 mapping, runbook, debug log
+docs/                    SOC 2 mapping, runbook, debug log, adversarial review
 ```
 
 ## Known limits
 
 - **Clio adapter is unverified against the real API.** Request shapes follow Clio's v4 conventions and are tested against the bundled mock only. Field names, OAuth and duplicate prevention need checking against Clio's current reference before real use.
-- **The compose file has not been run.** It was written without a Docker daemon available. The process-based staging check covers the same wiring.
+- **No run against a real model yet.** The Claude client, including the agent's tool-use turn, is unit-tested for request shape and error handling but has never completed a real call. The public demo runs the rule-based stand-in, which reads the samples well and free-typed messages poorly.
 - **The workflow runs inside the request.** Fine for a demo; with a real model, move it to a queue and return 202.
 - **SQLite, one CRM credential for all tenants, in-memory rate limiting.** Each is a single-instance simplification. Postgres with row-level security, per-tenant CRM credentials in a secrets manager, and a shared rate-limit store are the next steps.
 - **Conflict matching is name similarity over the whole list.** It will miss aliases and will not scale past a few thousand parties without an index.

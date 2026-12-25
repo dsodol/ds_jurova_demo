@@ -104,9 +104,19 @@ class Limitation(BaseModel):
     calendar_error: str | None = None
 
 
+class InvestigationSummary(BaseModel):
+    """What the investigator agent did. `status` is completed, stopped_at_limit or failed."""
+    status: str
+    turns: int
+    tool_calls: int
+    additional_names: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
 class IntakeResult(BaseModel):
     extraction: Extraction
     classification: Classification
+    investigation: InvestigationSummary | None = None
     entity_lookups: list[EntityLookup] = Field(default_factory=list)
     conflicts: list[ConflictHit]
     triage: Triage
@@ -128,6 +138,14 @@ class IntakeCreate(BaseModel):
 class Decision(BaseModel):
     decision: Literal["approve", "reject"]
     note: str = Field(default="", max_length=2000)
+
+
+class FeedbackIn(BaseModel):
+    """A lawyer's verdict on an analysis. `field` and `expected` say what should have come out."""
+    verdict: Literal["correct", "incorrect"]
+    field: Literal["practice_area", "urgency", "disposition", "client_name", "other"] | None = None
+    expected: str | None = Field(default=None, max_length=200)
+    note: str = Field(default="", max_length=1000)
 
 
 class PartyIn(BaseModel):

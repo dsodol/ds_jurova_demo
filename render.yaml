@@ -19,5 +19,10 @@ services:
         value: mock
       - key: ENRICHMENT
         value: "on"
-      # To run the demo on Claude instead of the rule-based stand-in, set LLM_PROVIDER=anthropic
-      # and add ANTHROPIC_API_KEY in the Render dashboard. A public demo spends that key's budget.
+      # Spend cap: at most this many analysed intakes per UTC day when a paid model is configured.
+      # Past the cap, intakes are still stored and routed to a person, just not analysed.
+      - key: LLM_DAILY_INTAKE_BUDGET
+        value: "150"
+      # To run the demo on Claude instead of the rule-based stand-in: in the Render dashboard set
+      # LLM_PROVIDER=anthropic and add ANTHROPIC_API_KEY as a secret. Each intake is about five
+      # model calls, so the cap above bounds what a public demo can spend.

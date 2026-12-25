@@ -20,3 +20,30 @@ jobs:
         run: python -m evals.run_evals --threshold 0.95
       - name: Staging stack smoke test
         run: bash scripts/staging_check.sh
+
+  staging-compose:
+    # Builds the production image and runs the staging stack from docker-compose.staging.yml:
+    # app, outbox worker and mock CRM (failing its first two writes), then the smoke test.
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.staging.yml
+      ENRICHMENT: "off"
+      MOCK_CRM_FAIL_FIRST: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the stack
+        run: docker compose up -d --build
+      - name: Seed demo firms
+        run: docker compose run --rm -T app python -m scripts.seed > seed.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install httpx==0.29.0
+      - name: Wait for the app
+        run: |
+          for i in $(seq 1 30); do curl -fs http://localhost:8000/healthz && break; sleep 2; done
+      - name: Smoke test against the containers
+        run: python -m scripts.smoke_test --base-url http://localhost:8000 --admin-key "$(grep -m1 admin seed.txt | awk '{print $2}')"
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --tail 80
