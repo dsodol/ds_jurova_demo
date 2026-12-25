@@ -1,0 +1,45 @@
+# Staging: the same image as production, wired to a mock CRM instead of a real one.
+#
+#   docker compose -f docker-compose.staging.yml up --build -d
+#   docker compose -f docker-compose.staging.yml run --rm app python -m scripts.seed
+#   python -m scripts.smoke_test --base-url http://localhost:8000 --admin-key <admin key from seed>
+#
+# To rehearse a CRM outage: MOCK_CRM_FAIL_FIRST=5 docker compose -f docker-compose.staging.yml up -d mock-crm
+# To use the real model: set LLM_PROVIDER=anthropic and ANTHROPIC_API_KEY in your shell first.
+services:
+  app:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      APP_ENV: staging
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-5-6}
+      ENRICHMENT: ${ENRICHMENT:-on}
+      CRM_PROVIDER: clio
+      CRM_BASE_URL: http://mock-crm:9000
+      CRM_TOKEN: staging-token
+    volumes: ["staging-data:/data"]
+    depends_on: [mock-crm]
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker", "--loop", "30"]
+    environment:
+      APP_ENV: staging
+      CRM_PROVIDER: clio
+      CRM_BASE_URL: http://mock-crm:9000
+      CRM_TOKEN: staging-token
+    volumes: ["staging-data:/data"]
+    depends_on: [app]
+
+  mock-crm:
+    build: .
+    command: ["uvicorn", "--factory", "app.integrations.mock_crm:create_mock_crm", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      MOCK_CRM_TOKEN: staging-token
+      MOCK_CRM_FAIL_FIRST: ${MOCK_CRM_FAIL_FIRST:-0}
+    ports: ["9000:9000"]
+
+volumes:
+  staging-data:
