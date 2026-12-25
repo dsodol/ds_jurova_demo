@@ -54,8 +54,12 @@
 <body>
 <header>
   <h1>IntakeFlow review console</h1>
-  <input id="key" type="password" placeholder="Staff or admin API key" style="max-width:300px" autocomplete="off">
-  <button id="load">Load intakes</button>
+  <span id="auth" style="display:flex;gap:8px;align-items:center">
+    <label for="key" class="muted">API key</label>
+    <input id="key" type="password" placeholder="Staff or admin API key" style="width:260px" autocomplete="off">
+    <button id="load">Load intakes</button>
+  </span>
+  <span id="demoauth" class="muted" style="display:none">Demo workspace · no sign-in needed</span>
   <span id="msg" role="status"></span>
 </header>
 <div id="banner"></div>
@@ -73,7 +77,7 @@
           <li><strong>Approve or reject.</strong> Approving sends a contact and a matter to the demo's practice-management system.</li>
           <li><strong>Watch "Integrations"</strong> (bottom left) to see each external API call, its speed and its status.</li>
         </ol>
-        <p id="keynote" class="muted" style="margin:8px 0 0">No sign-in is needed: the demo key is already filled in.</p>
+        <p id="keynote" class="muted" style="margin:8px 0 0">No sign-in is needed.</p>
       </div>
       <div>
         <h2 style="margin-top:8px">What to expect from each sample</h2>
@@ -280,13 +284,15 @@ $("submit").onclick = () => {
 // ---- public demo: the server publishes a key for a fictional firm ----
 fetch("/v1/demo").then((r) => r.json()).then((d) => {
   if (!d.demo) {
-    $("keynote").textContent = "Paste a staff or admin API key in the box at the top right, then click \"Load intakes\".";
+    $("keynote").textContent = "Paste a staff or admin API key in the \"API key\" box at the top right, then click \"Load intakes\".";
     return;
   }
   $("modelnote").textContent = d.llm === "mock"
     ? "Good to know: this demo runs a rule-based stand-in for the language model, so it costs nothing to host. The samples are written to suit it; messages you type yourself get a simpler reading than a real model would give. Everything else (the workflow, the checks, the API calls) is the real code."
     : "This demo is running on a live language model.";
   $("key").value = d.key;
+  $("auth").style.display = "none";       // the demo signs itself in; an empty-looking key box only confuses
+  $("demoauth").style.display = "inline";
   $("banner").style.display = "block";
   $("banner").textContent = `Public demo for "${d.firm}". All data is fictional and this workspace is shared by everyone with the link, so do not enter real personal information. The firm's conflict list contains: ${d.conflict_list.join(", ")}.`;
   loadList().catch(fail);
