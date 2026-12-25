@@ -4,7 +4,7 @@ AI-assisted client intake for law firms. A prospective client's message goes thr
 
 It is a small multi-tenant service: one deployment serves several firms, each with its own keys, conflict list, intakes and audit trail.
 
-**Try it:** the public demo opens the review console with a fictional firm and five one-click sample intakes. See [Deploying the public demo](#deploying-the-public-demo) for the one-click deploy.
+**Live demo: https://intakeflow-demo.onrender.com** It opens the review console with a fictional firm and five one-click sample intakes. It runs on a free hosting plan, so the first load after an idle period can take up to a minute.
 
 ![Review console](docs/console.png)
 
