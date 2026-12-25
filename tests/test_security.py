@@ -264,3 +264,12 @@ def test_a_late_workflow_run_cannot_overwrite_a_decision(env):
     repo = db.Repo(env.conn, env.tenant_a)
     assert repo.update_intake(intake["id"], only_if_undecided=True, status="qualified") is False
     assert env.call("GET", f"/v1/intakes/{intake['id']}").json()["status"] == "rejected"
+
+
+def test_demo_mode_is_capped_by_default(monkeypatch):
+    monkeypatch.setenv("DEMO_MODE", "1")
+    monkeypatch.setenv("APP_ENV", "demo")
+    monkeypatch.delenv("LLM_DAILY_INTAKE_BUDGET", raising=False)
+    assert Settings.from_env().llm_daily_intake_budget == 150
+    monkeypatch.setenv("DEMO_MODE", "0")
+    assert Settings.from_env().llm_daily_intake_budget == 0

@@ -39,6 +39,7 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         e = os.environ.get
+        demo = e("DEMO_MODE", "0").lower() in {"1", "on", "true"}
         return cls(
             env=e("APP_ENV", "dev"),
             database_path=e("DATABASE_PATH", "intakeflow.db"),
@@ -52,9 +53,10 @@ class Settings:
             low_confidence_threshold=float(e("LOW_CONFIDENCE_THRESHOLD", "0.6")),
             rate_limit_per_minute=int(e("RATE_LIMIT_PER_MINUTE", "30")),
             agent_enabled=e("AGENT", "on").lower() not in {"off", "0", "false"},
-            llm_daily_intake_budget=int(e("LLM_DAILY_INTAKE_BUDGET", "0")),
+            # A public demo is capped by default, so adding a model key to it cannot run up a bill.
+            llm_daily_intake_budget=int(e("LLM_DAILY_INTAKE_BUDGET", "150" if demo else "0")),
             enrichment_enabled=e("ENRICHMENT", "on").lower() not in {"off", "0", "false"},
-            demo_mode=e("DEMO_MODE", "0").lower() in {"1", "on", "true"},
+            demo_mode=demo,
             demo_key=e("DEMO_KEY", "ifk_public_demo_key"),
             port=int(e("PORT", "8000")),
             log_level=e("LOG_LEVEL", "INFO"),

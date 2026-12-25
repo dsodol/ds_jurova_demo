@@ -1,6 +1,6 @@
 # Adversarial review
 
-Version reviewed: 0.3.0, on the live demo and this repository.
+Version reviewed: 0.3.1, on the live demo and this repository.
 
 Stance: a hiring engineer at a legal-intake AI company who would rather find a reason to say no. Each requirement in the job posting is a checkbox. A box is ticked only where there is evidence a stranger can check; "the code exists" is not evidence that it works.
 
@@ -53,7 +53,7 @@ Of 17 checkboxes, 12 are ticked, 2 are ticked in structure but unproven on a rea
 
 These cannot be closed from inside the repository.
 
-1. **Run it on a real model.** Set `LLM_PROVIDER=anthropic` and add `ANTHROPIC_API_KEY` in the Render dashboard. The blueprint already caps analysed intakes at 150 a day. Then run the "evals (live model)" workflow and fix what it finds. This single step moves rows 4, 5, 6 and 12 from "structure" to "shown".
+1. **Run it on a real model.** Set `LLM_PROVIDER=anthropic` and add `ANTHROPIC_API_KEY` in the Render dashboard. Demo mode caps analysed intakes at 150 a day by default. Then run the "evals (live model)" workflow and fix what it finds. This single step moves rows 4, 5, 6 and 12 from "structure" to "shown".
 2. **Point the CRM adapter at a real sandbox.** A Clio developer account would turn row 8 from "partly" to "ticked". Field names and duplicate handling are the likely surprises.
 3. **Write the application email in your own words**, including that the project was built with an AI coding agent. The commit history is authored by "Claude" and anyone who opens it will see that.
 4. **Put it in front of one lawyer** for fifteen minutes and record what they say with the feedback control.
