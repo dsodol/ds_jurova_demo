@@ -195,7 +195,7 @@ app/audit.py             hash-chained audit log
 app/security.py          keys and redaction
 evals/                   labelled cases and the scorer
 tests/                   pytest suite
-docs/                    SOC 2 mapping, runbook, debug log, adversarial review
+docs/                    SOC 2 mapping, runbook, debug log
 ```
 
 ## Known limits
