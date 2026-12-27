@@ -128,6 +128,20 @@ def test_password_matches():
     assert not password_matches(None, "x") and not password_matches("", "x")
 
 
+def test_a_password_pasted_with_a_trailing_line_break_is_used_without_it(monkeypatch, tmp_path):
+    monkeypatch.setenv("UI_PASSWORD", f"  {PASSWORD}\n")
+    monkeypatch.setenv("DEMO_MODE", "1")
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "pasted.db"))
+    settings = Settings.from_env()
+    assert settings.ui_password == PASSWORD
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/v1/demo", auth=("x", PASSWORD)).status_code == 200
+        assert client.get("/v1/demo", auth=("x", PASSWORD + "\n")).status_code == 401
+    monkeypatch.setenv("UI_PASSWORD", "short \n\n\n\n\n\n\n\n")  # padding does not make a password long enough
+    with pytest.raises(ValueError, match="at least 12 characters"):
+        Settings.from_env()
+
+
 def test_bearer_matches():
     assert bearer_matches("Bearer abc123", "abc123")
     assert not bearer_matches("Bearer abc123", "abc1234") and not bearer_matches("bearer abc123", "abc123")

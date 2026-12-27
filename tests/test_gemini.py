@@ -110,6 +110,21 @@ def test_an_error_message_that_repeats_the_key_is_shown_without_it():
     assert "k-test-secret" not in str(caught.value) and "[key removed]" in str(caught.value)
 
 
+def test_a_key_pasted_with_a_trailing_line_break_is_used_without_it(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "  k-from-a-form\n")
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers["x-goog-api-key"])
+        return ok(reply({"text": '{"a": 1}'}))
+
+    llm = GeminiLLM("gemini-test", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert llm.complete(task="t", system="s", user="u") == '{"a": 1}' and seen == ["k-from-a-form"]
+    monkeypatch.setenv("GEMINI_API_KEY", " \n")
+    with pytest.raises(ValueError, match="needs GEMINI_API_KEY"):
+        GeminiLLM("gemini-test")
+
+
 # ---- rate limits and failures ----
 
 def test_a_per_minute_limit_waits_as_told_and_retries_once():

@@ -82,7 +82,8 @@ class Settings:
             enrichment_enabled=e("ENRICHMENT", "on").lower() not in {"off", "0", "false"},
             demo_mode=demo,
             demo_key=e("DEMO_KEY", PUBLIC_DEMO_KEY),
-            ui_password=e("UI_PASSWORD", ""),
+            # A value pasted into a host's form often ends with a space or a line break.
+            ui_password=e("UI_PASSWORD", "").strip(),
             require_ui_password=e("REQUIRE_UI_PASSWORD", "0").lower() in {"1", "on", "true"},
             port=int(e("PORT", "8000")),
             log_level=e("LOG_LEVEL", "INFO"),

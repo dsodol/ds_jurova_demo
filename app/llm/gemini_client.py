@@ -146,7 +146,8 @@ class GeminiLLM:
     def __init__(self, model: str, api_key: str | None = None, *, thinking_level: str | None = None,
                  timeout: float = 60.0, client: httpx.Client | None = None,
                  sleep: Callable[[float], None] = time.sleep, max_rate_limit_wait: float = 20.0):
-        key = api_key or os.environ.get("GEMINI_API_KEY")
+        # A key pasted into a host's form often ends with a space or a line break.
+        key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
         if not key:
             raise ValueError("LLM_PROVIDER=gemini needs GEMINI_API_KEY")
         if thinking_level and thinking_level.lower() not in THINKING_LEVELS:

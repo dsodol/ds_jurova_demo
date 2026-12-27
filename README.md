@@ -157,7 +157,7 @@ Every run stores the provider, model and prompt version, and each step attempt s
 ## Testing
 
 ```bash
-python -m pytest                 # 125 tests (one more calls the real public APIs and runs only with RUN_LIVE=1): workflow, agent limits, failure injection, security, tenancy, races, public APIs, CRM delivery, the Gemini client, the password gate
+python -m pytest                 # 127 tests (one more calls the real public APIs and runs only with RUN_LIVE=1): workflow, agent limits, failure injection, security, tenancy, races, public APIs, CRM delivery, the Gemini client, the password gate
 python -m evals.run_evals        # 13 labelled cases, 39 field checks, gated in CI
 bash scripts/staging_check.sh    # boots app + mock CRM (failing its first 2 writes), runs the smoke test
 ```
