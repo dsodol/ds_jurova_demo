@@ -179,6 +179,13 @@ async function showDetail(id) {
     el("h3", { textContent: "Step trace" }),
     el("pre", { textContent: runs.map((r) => `run ${r.id} [${r.status}] ${r.provider}/${r.model}, prompts ${r.prompt_version}\n` +
       r.steps.map((s) => `  ${s.step.padEnd(30)} attempt ${s.attempt}  ${s.status.padEnd(5)} ${String(s.latency_ms).padStart(5)} ms${s.error ? "  " + s.error : ""}`).join("\n")).join("\n\n") }),
+    // For work on prompts: what the model was sent at each step and what it answered.
+    el("details", {}, el("summary", { className: "muted", textContent: "What each step received and returned (contact details removed)" }),
+      runs.map((r) => r.steps.map((s) => el("details", { style: "margin:6px 0 0 14px" },
+        el("summary", { textContent: `${s.step}, attempt ${s.attempt}: ${s.status}` }),
+        s.input_redacted ? [el("div", { className: "muted", textContent: "Received" }), el("pre", { textContent: s.input_redacted })] : "",
+        s.output_redacted ? [el("div", { className: "muted", textContent: "Returned" }), el("pre", { textContent: s.output_redacted })] : "",
+        s.error ? [el("div", { className: "muted", textContent: "Error" }), el("pre", { textContent: s.error })] : "")))),
     el("details", {}, el("summary", { className: "muted", textContent: "Raw result JSON" }), el("pre", { textContent: JSON.stringify(it.result, null, 2) }))]));
 }
 const refresh = (id) => Promise.all([loadList(id), showDetail(id)]);
@@ -199,11 +206,17 @@ fetch("/v1/demo").then((r) => r.json()).then((d) => {
   }
   $("modelnote").textContent = d.llm === "mock"
     ? "Good to know: this demo runs a rule-based stand-in for the language model, so it costs nothing to host. The samples are written to suit it; messages you type yourself get a simpler reading than a real model would give. Everything else (the workflow, the checks, the API calls) is the real code."
-    : "This demo is running on a live language model.";
+    : `This workspace runs on a live language model: ${d.llm} (${d.model}). An intake is several model calls, so allow up to half a minute.`;
   $("key").value = d.key;
   $("auth").style.display = "none";       // the demo signs itself in; an empty-looking key box only confuses
   $("demoauth").style.display = "inline";
   $("banner").style.display = "block";
-  $("banner").textContent = `Public demo for "${d.firm}". All data is fictional and this workspace is shared by everyone with the link, so do not enter real personal information. The firm's conflict list contains: ${d.conflict_list.join(", ")}.`;
+  if (d.private) {
+    $("demoauth").textContent = "Private workspace · signed in";
+    $("keynote").textContent = "You are signed in with the workspace password.";
+    $("banner").textContent = `Private workspace for "${d.firm}", behind a password. Use fictional data only: on a free model key, the provider may use what you send to improve its products. The firm's conflict list contains: ${d.conflict_list.join(", ")}.`;
+  } else {
+    $("banner").textContent = `Public demo for "${d.firm}". All data is fictional and this workspace is shared by everyone with the link, so do not enter real personal information. The firm's conflict list contains: ${d.conflict_list.join(", ")}.`;
+  }
   loadList().catch(fail);
 }).catch(() => {});

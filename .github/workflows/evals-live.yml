@@ -1,19 +1,29 @@
-# Runs the labelled eval cases against the real model. Manual trigger only, because it spends money.
+# Runs the labelled eval cases against a real model. Manual trigger only: it uses a paid or
+# rate-limited key.
 #
 # Setup, once: repository Settings -> Secrets and variables -> Actions -> New repository secret,
-# name ANTHROPIC_API_KEY. The key stays in GitHub; it is never committed or printed.
+# named ANTHROPIC_API_KEY or GEMINI_API_KEY. The key stays in GitHub; it is never committed or printed.
 # Then: Actions -> "evals (live model)" -> Run workflow. The score appears in the run summary.
 name: evals (live model)
 on:
   workflow_dispatch:
     inputs:
+      provider:
+        description: Provider
+        type: choice
+        options: [anthropic, gemini]
+        default: anthropic
       model:
-        description: Model ID
-        default: claude-sonnet-5-6
+        description: Model ID (empty uses the provider's default from app/config.py)
+        default: ""
+      delay:
+        description: Seconds to wait between cases (a free Gemini key needs about 20)
+        default: "0"
 
 jobs:
   evals:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,13 +35,27 @@ jobs:
         shell: bash  # explicit bash enables pipefail, so a crashed eval run fails the job
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Inputs reach the script as environment variables, never as script text.
+          PROVIDER: ${{ inputs.provider }}
+          MODEL: ${{ inputs.model }}
+          DELAY: ${{ inputs.delay }}
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then echo "Add the ANTHROPIC_API_KEY repository secret first." >&2; exit 1; fi
-          python -m evals.run_evals --provider anthropic --model "${{ inputs.model }}" --threshold 0 | tee report.json
-          {
-            echo "## Live eval: ${{ inputs.model }}"
-            python -c "import json; r=json.load(open('report.json')); print(f\"**{r['passed']} of {r['checks']} checks passed ({r['accuracy']:.0%})**\n\"); [print(f\"- {f['case']}: {f['field']} expected {f['want']!r}, got {f['got']!r}\") for f in r['failures']]"
-          } >> "$GITHUB_STEP_SUMMARY"
+          key_name="$(echo "$PROVIDER" | tr '[:lower:]' '[:upper:]')_API_KEY"
+          if [ -z "${!key_name}" ]; then echo "Add the $key_name repository secret first." >&2; exit 1; fi
+          python -m evals.run_evals --provider "$PROVIDER" ${MODEL:+--model "$MODEL"} --delay "$DELAY" --threshold 0 | tee report.json
+          python - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json
+          r = json.load(open("report.json"))
+          print(f"## Live eval: {r['provider']} ({r['model']})\n")
+          print(f"**{r['passed']} of {r['checks']} checks passed ({r['accuracy']:.0%})**\n")
+          for f in r["failures"]:
+              print(f"- {f['case']}: {f['field']} expected {f['want']!r}, got {f['got']!r}")
+          if r["errors"]:
+              print("\n### Runs that did not finish\n")
+              for e in r["errors"]:
+                  print(f"- {e['case']}: {e['error']}")
+          EOF
       - uses: actions/upload-artifact@v4
         with:
           name: live-eval-report

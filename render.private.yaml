@@ -1,0 +1,49 @@
+# Render Blueprint for a PRIVATE deployment on a real model. It creates a second, separate
+# service. The public demo (render.yaml) is not touched.
+#
+# What differs from the public demo:
+#   - every page and API route asks for a password (UI_PASSWORD); only /healthz stays open
+#   - the model is Gemini, through GEMINI_API_KEY
+#   - the workspace key is the deployment's own, not the published demo key
+#
+# To create it: Render dashboard > New > Blueprint > connect this repository, choose the
+# branch "lab", and put "render.private.yaml" in the Blueprint Path field. Render then asks for
+# the two values marked "sync: false". Render stores them; they are not in this repository.
+services:
+  - type: web
+    name: intakeflow-lab
+    runtime: docker
+    plan: free
+    branch: lab
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_ENV
+        value: lab
+      - key: DEMO_MODE
+        value: "1"
+      # The service refuses to start without a password, so it can never come up open.
+      - key: REQUIRE_UI_PASSWORD
+        value: "1"
+      # Your choice, at least 12 characters. The browser asks for it once; any user name works.
+      - key: UI_PASSWORD
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      # An API key from Google AI Studio. On a free key Google may use what is sent to improve
+      # its products, so use fictional data only.
+      - key: GEMINI_API_KEY
+        sync: false
+      # Free keys have per-model limits, shown in AI Studio. Flash-Lite allows far more requests
+      # a day than gemini-3.8-flash. Change the model here or in the dashboard.
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      # Flash-Lite thinks at its "minimal" level unless told otherwise, and Google notes that this
+      # can end multi-step tool use early. To try another level, add GEMINI_THINKING_LEVEL (low,
+      # medium or high) in the dashboard.
+      - key: ENRICHMENT
+        value: "on"
+      # One intake is five to eight model calls. This caps analysed intakes per UTC day; past it,
+      # an intake is stored and routed to a person without analysis.
+      - key: LLM_DAILY_INTAKE_BUDGET
+        value: "60"

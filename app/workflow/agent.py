@@ -126,7 +126,8 @@ class Investigator:
                 break
             self.trace("investigate", turn, "ok", None,
                        json.dumps([{"tool": c.name, "input": c.input} for c in reply.tool_calls]), None, started)
-            transcript.append({"role": "assistant", "text": reply.text, "tool_calls": reply.tool_calls})
+            transcript.append({"role": "assistant", "text": reply.text, "tool_calls": reply.tool_calls,
+                               "raw": reply.raw})
             for call in reply.tool_calls:
                 started = time.perf_counter()
                 if result.tool_calls >= MAX_TOOL_CALLS:

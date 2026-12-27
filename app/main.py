@@ -1,8 +1,12 @@
 """HTTP API. Run: uvicorn --factory app.main:create_app"""
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
 import json
 import logging
+import secrets
 import sqlite3
 import time
 import uuid
@@ -11,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, audit, db
@@ -40,6 +44,26 @@ DEMO_FIRM = {
     "parties": [("Northwind Logistics Inc.", "client", "M-2031"), ("Derek Olsen", "adverse", "M-1877")],
 }
 DEMO_CRM_TOKEN = "demo-crm-token"
+FAILED_PASSWORD_DELAY = 0.5  # seconds; slows guessing on a private deployment
+
+
+def password_matches(authorization: str | None, expected: str) -> bool:
+    """True if an HTTP Basic header carries the deployment's password. The user name is ignored."""
+    if not authorization or not authorization.lower().startswith("basic "):
+        return False
+    try:
+        decoded = base64.b64decode(authorization[6:].strip(), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        return False
+    _user, sep, password = decoded.partition(":")
+    return bool(sep) and secrets.compare_digest(password.encode(), expected.encode())
+
+
+def bearer_matches(authorization: str | None, expected: str | None) -> bool:
+    """True if the header is exactly "Bearer <expected>". Compared in constant time."""
+    if not authorization or not expected:
+        return False
+    return secrets.compare_digest(authorization.encode(), f"Bearer {expected}".encode())
 
 
 def ensure_demo_data(settings: Settings) -> None:
@@ -85,6 +109,7 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
 
     app = FastAPI(title="IntakeFlow", version=__version__,
                   docs_url=None if settings.env == "prod" else "/docs", redoc_url=None)
+    own_crm_token: str | None = None  # set when this process runs the built-in mock CRM behind a password
     if settings.demo_mode:
         ensure_demo_data(settings)
         if crm is None:
@@ -93,13 +118,40 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
             from .integrations.clio import ClioLikeAdapter
             from .integrations.mock_crm import create_mock_crm
 
-            app.mount("/mock-crm", create_mock_crm(fail_first=0, token=DEMO_CRM_TOKEN))
-            crm = ClioLikeAdapter(base_url=f"http://127.0.0.1:{settings.port}/mock-crm", token=DEMO_CRM_TOKEN)
+            # Behind a password the mock CRM gets a token of its own, made at start-up: the demo
+            # token is in the public repository. This process presents that token when it calls
+            # the mock CRM, and the password gate below lets those calls through on it.
+            crm_token = secrets.token_urlsafe(24) if settings.ui_password else DEMO_CRM_TOKEN
+            own_crm_token = crm_token if settings.ui_password else None
+            app.mount("/mock-crm", create_mock_crm(fail_first=0, token=crm_token))
+            crm = ClioLikeAdapter(base_url=f"http://127.0.0.1:{settings.port}/mock-crm", token=crm_token)
             crm.name = "built-in mock CRM (Clio-style API)"
     app.state.crm_adapter = crm
 
     def runner(repo: db.Repo) -> WorkflowRunner:
         return WorkflowRunner(llm, repo, settings, today=today, sleep=sleep, enrichment=enrich)
+
+    if settings.ui_password:
+        @app.middleware("http")
+        async def password_gate(request: Request, call_next):
+            # One shared password in front of everything: the console, its files, the API and the
+            # API reference. One path stays open: the health check, which the host polls. The
+            # built-in mock CRM is called by this process alone, which cannot send the password, so
+            # under /mock-crm/ the token made at start-up is accepted in its place.
+            # Registered before access_log, so that one wraps it: refusals are logged and carry
+            # the same security headers as every other response.
+            path = request.url.path
+            if path == "/healthz":
+                return await call_next(request)
+            header = request.headers.get("authorization")
+            if password_matches(header, settings.ui_password) or (
+                    path.startswith("/mock-crm/") and bearer_matches(header, own_crm_token)):
+                return await call_next(request)
+            if header:
+                await asyncio.sleep(FAILED_PASSWORD_DELAY)
+            return PlainTextResponse("This workspace is private. A password is required.", status_code=401, headers={
+                "WWW-Authenticate": 'Basic realm="IntakeFlow private workspace", charset="UTF-8"',
+                "Cache-Control": "no-store"})
 
     @app.middleware("http")
     async def access_log(request: Request, call_next):
@@ -178,10 +230,15 @@ def create_app(settings: Settings | None = None, llm: LLMClient | None = None,
 
     @app.get("/v1/demo")
     def demo():
-        """Tells the console whether this is the public demo. The key is published only in demo mode."""
+        """Tells the console whether this is a demo workspace. The key is handed out only in demo mode.
+
+        In the public demo that key is published. In a private deployment this route, like every
+        other, sits behind the password, and the key is the workspace's own.
+        """
         if not settings.demo_mode:
             return {"demo": False}
-        return {"demo": True, "key": settings.demo_key, "firm": DEMO_FIRM["name"], "llm": llm.provider,
+        return {"demo": True, "private": bool(settings.ui_password), "key": settings.demo_key,
+                "firm": DEMO_FIRM["name"], "llm": llm.provider, "model": llm.model,
                 "conflict_list": [name for name, _role, _ref in DEMO_FIRM["parties"]]}
 
     @app.get("/v1/integrations")

@@ -17,9 +17,15 @@ class ToolCall:
 
 @dataclass
 class AgentTurn:
-    """One model reply in a tool-using conversation: text, tool calls, or both."""
+    """One model reply in a tool-using conversation: text, tool calls, or both.
+
+    `raw` is the provider's own form of this turn, when the provider needs it back unchanged on
+    the next request (Gemini does: its tool calls carry signatures and ids). It is opaque to
+    everything outside the client that produced it.
+    """
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    raw: object | None = None
 
 
 class LLMClient(Protocol):
@@ -36,7 +42,7 @@ class LLMClient(Protocol):
 
         `transcript` is provider-neutral, oldest first:
           {"role": "user", "text": str}
-          {"role": "assistant", "text": str, "tool_calls": [ToolCall, ...]}
+          {"role": "assistant", "text": str, "tool_calls": [ToolCall, ...], "raw": AgentTurn.raw}
           {"role": "tool", "tool_call_id": str, "name": str, "content": str, "is_error": bool}
         `tools` entries are {"name", "description", "input_schema"} (JSON Schema).
         """

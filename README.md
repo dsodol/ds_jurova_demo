@@ -91,11 +91,14 @@ curl -s localhost:8000/v1/intakes -H "X-API-Key: $STAFF_KEY" -H "Content-Type: a
 
 That one comes back `needs_conflict_review`, because Northwind is on the demo firm's client list.
 
-To use Claude instead of the mock:
+To use a real model instead of the mock:
 
 ```bash
 export LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=...   # model set by ANTHROPIC_MODEL
 python -m evals.run_evals --provider anthropic        # measure before trusting it
+
+export LLM_PROVIDER=gemini GEMINI_API_KEY=...         # model set by GEMINI_MODEL
+python -m evals.run_evals --provider gemini --delay 20   # a free key has low per-minute limits
 ```
 
 ## API
@@ -125,6 +128,8 @@ The `intake` role is for a public web form. It can submit, and receives only `{i
 | Model returns prose, a code fence or truncated JSON | Tolerant parser; if still invalid, a repair turn tells the model what was wrong |
 | Model returns a value outside the schema | Rejected by Pydantic (`extra="forbid"`, enums, ranges), then retried |
 | Provider timeout or 5xx | Retried with backoff; after `MAX_STEP_ATTEMPTS` the intake goes to a human with the failure recorded. The lead is never dropped |
+| Provider rate limit (a free Gemini key) | A per-minute limit is waited out once, for as long as the provider asks, up to 20 seconds. A daily quota fails at once, because waiting cannot help. The intake then goes to a human like any other failure |
+| Provider blocks the prompt or returns nothing | Treated as a failure of the step, not as an empty answer |
 | Client text tries to inject instructions | Delimiter tags are stripped from client text, the system prompt marks it as data, and outputs are schema-bound. Final routing is code |
 | Public API down, slow or changed shape | Timeout, one retry, then the step is traced as an error and the intake continues without that enrichment |
 | CRM down or rate limiting | Adapter retries 429/5xx; the outbox retries later with backoff, then dead-letters and writes an audit entry |
@@ -144,6 +149,7 @@ Every run stores the provider, model and prompt version, and each step attempt s
 - **Audit log.** Append-only (database triggers reject UPDATE and DELETE) and hash-chained per tenant, so tampering by someone with database access is detectable.
 - **Browser hardening.** The console runs under a content security policy with no inline script, cannot be framed, and renders all server data as text. Every response carries `nosniff`, `X-Frame-Options` and `Referrer-Policy`; HSTS outside dev.
 - **Spend cap.** `LLM_DAILY_INTAKE_BUDGET` limits analysed intakes per day on a paid model.
+- **Private deployments.** `UI_PASSWORD` puts one password (HTTP Basic) in front of every page and API route; only `/healthz` stays open. `REQUIRE_UI_PASSWORD=1` makes the service refuse to start without one. Behind a password the workspace key and the mock-CRM token are no longer the published ones.
 - **Config guards.** `APP_ENV=prod` refuses to start on the mock LLM, in demo mode, or with a non-HTTPS CRM URL.
 
 `docs/SOC2_CONTROLS.md` maps these to SOC 2 criteria and lists what is still missing.
@@ -151,7 +157,7 @@ Every run stores the provider, model and prompt version, and each step attempt s
 ## Testing
 
 ```bash
-python -m pytest                 # 98 tests: workflow, agent limits, failure injection, security, tenancy, races, public APIs, CRM delivery
+python -m pytest                 # 125 tests (one more calls the real public APIs and runs only with RUN_LIVE=1): workflow, agent limits, failure injection, security, tenancy, races, public APIs, CRM delivery, the Gemini client, the password gate
 python -m evals.run_evals        # 13 labelled cases, 39 field checks, gated in CI
 bash scripts/staging_check.sh    # boots app + mock CRM (failing its first 2 writes), runs the smoke test
 ```
@@ -159,9 +165,9 @@ bash scripts/staging_check.sh    # boots app + mock CRM (failing its first 2 wri
 What the two eval modes tell you:
 
 - **Mock provider** (CI default). The mock is keyword rules, so a pass shows that the pipeline, contracts, guards and routing work end to end. It says nothing about model quality.
-- **`--provider anthropic`.** Runs the same cases against the real model. This is the number that matters for prompt changes. It has not been run in this repository's history, because no API key was available when it was built; expect to tune prompts and add cases from real misses.
+- **`--provider anthropic` or `--provider gemini`.** Runs the same cases against the real model. This is the number that matters for prompt changes. It has not been run in this repository's history, because no API key was available when it was built; expect to tune prompts and add cases from real misses.
 
-To run it without a key on your machine: add `ANTHROPIC_API_KEY` as a repository secret, then run the "evals (live model)" workflow from the Actions tab. The score and every miss appear in the run summary.
+To run it without a key on your machine: add `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` as a repository secret, then run the "evals (live model)" workflow from the Actions tab and pick the provider. The score, every miss, and every run that did not finish (with the provider's error) appear in the run summary.
 
 CI also builds the Docker image and runs the staging stack from `docker-compose.staging.yml` (app, outbox worker, mock CRM), then the smoke test against the containers.
 
@@ -176,6 +182,30 @@ Demo mode (`DEMO_MODE=1`) seeds one fictional firm, publishes an API key for it 
 
 Any host that runs a Docker image and sets `PORT` works the same way.
 
+## A private deployment on a real model
+
+For trying the workflow on a real model without opening it to everyone. `render.private.yaml` creates a second Render service from the `lab` branch. It is the same code as the public demo, with three differences:
+
+- **A password in front of everything.** `UI_PASSWORD` turns on HTTP Basic authentication for every page and API route, the API reference included. The browser asks once, and any user name works. Only `/healthz` stays open, because the host polls it. With `REQUIRE_UI_PASSWORD=1` the service refuses to start without a password of at least 12 characters, so it cannot come up open by mistake.
+- **Its own workspace key.** The published demo key is in this repository, so a private workspace does not use it. Its key is derived from the password and reaches the console only after the password has been given.
+- **Gemini as the model.** `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`. The client (`app/llm/gemini_client.py`) is plain REST against `generateContent`, which is stateless: nothing about an intake is kept on the provider's side as conversation state.
+
+To create it:
+
+1. Get an API key in Google AI Studio.
+2. In the Render dashboard choose New, then Blueprint. Connect this repository, choose the branch `lab`, and enter `render.private.yaml` as the Blueprint Path.
+3. Render asks for `UI_PASSWORD` and `GEMINI_API_KEY`. Enter them there. Render stores them, and they never reach this repository.
+
+About a free Gemini key:
+
+- Limits are set per model and shown in AI Studio. When this was written, free keys were reported to allow about 20 requests a day on `gemini-3.8-flash` and several hundred on Flash-Lite, which is why `gemini-3.5-flash-lite` is the default here. One intake is five to eight model calls; `AGENT=off` brings that down to four.
+- Google may use what a free key sends to improve its products. Use fictional data only.
+- Flash-Lite thinks at its "minimal" level by default, and Google notes that this can end multi-step tool use early. The investigation step is the one place where that matters. `GEMINI_THINKING_LEVEL` (`low`, `medium`, `high`) changes it. The conflict check itself is code and does not depend on it.
+- The two Render services share the free plan's monthly instance hours. A sleeping service uses none.
+- Like the public demo, the data resets whenever the service restarts. On the free plan that includes waking up after 15 idle minutes.
+
+For work on prompts, the console shows what each step was sent and what the model answered, under "What each step received and returned".
+
 ## Staging
 
 `docker-compose.staging.yml` runs the production image against the mock CRM, with a polling outbox worker. `MOCK_CRM_FAIL_FIRST=N` rehearses a CRM outage. Without Docker, `scripts/staging_check.sh` runs the same stack as local processes; CI runs it on every pull request.
@@ -187,7 +217,7 @@ app/main.py              HTTP API, auth, roles
 app/workflow/runner.py   step orchestration, validation, repair, tracing
 app/workflow/agent.py    the investigator: bounded tool-using agent
 app/workflow/rules.py    conflict check, limitation flag, final decision
-app/llm/                 provider interface, Anthropic client, mock, versioned prompts
+app/llm/                 provider interface, Anthropic and Gemini clients, mock, versioned prompts
 app/integrations/        public-API clients (GLEIF, Nager.Date), CRM adapter, mock CRM, outbox
 app/workflow/enrichment.py   which names may be looked up, and graceful degradation
 app/db.py                schema and the tenant-scoped repository
@@ -201,7 +231,8 @@ docs/                    SOC 2 mapping, runbook, debug log
 ## Known limits
 
 - **Clio adapter is unverified against the real API.** Request shapes follow Clio's v4 conventions and are tested against the bundled mock only. Field names, OAuth and duplicate prevention need checking against Clio's current reference before real use.
-- **No run against a real model yet.** The Claude client, including the agent's tool-use turn, is unit-tested for request shape and error handling but has never completed a real call. The public demo runs the rule-based stand-in, which reads the samples well and free-typed messages poorly.
+- **No run against a real model yet.** The Claude client, including the agent's tool-use turn, is unit-tested for request shape and error handling but has never completed a real call. The Gemini client is written from Google's REST documentation and pinned by tests against a scripted transport; it has not completed a real call either. The public demo runs the rule-based stand-in, which reads the samples well and free-typed messages poorly.
+- **The private deployment's password is one shared secret.** It keeps strangers out. It is not a login: there are no named users, and the audit log still identifies a key, not a person.
 - **The workflow runs inside the request.** Fine for a demo; with a real model, move it to a queue and return 202.
 - **SQLite, one CRM credential for all tenants, in-memory rate limiting.** Each is a single-instance simplification. Postgres with row-level security, per-tenant CRM credentials in a secrets manager, and a shared rate-limit store are the next steps.
 - **Conflict matching is name similarity over the whole list.** It will miss aliases and will not scale past a few thousand parties without an index.

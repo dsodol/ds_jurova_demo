@@ -2,6 +2,7 @@
 
 Run: python -m evals.run_evals                      (mock LLM: checks plumbing and guards)
      python -m evals.run_evals --provider anthropic (real model: checks answer quality)
+     python -m evals.run_evals --provider gemini --delay 20  (a free key has low per-minute limits)
 
 Exits non-zero if overall accuracy is under --threshold, so CI can gate on it.
 """
@@ -11,6 +12,7 @@ import argparse
 import json
 import sys
 import tempfile
+import time
 from datetime import date
 from pathlib import Path
 
@@ -36,10 +38,10 @@ def observed(result) -> dict:
     }
 
 
-def run(provider: str, model: str | None = None) -> dict:
+def run(provider: str, model: str | None = None, delay: float = 0.0) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         settings = Settings(env="test", database_path=f"{tmp}/eval.db", llm_provider=provider,
-                            **({"anthropic_model": model} if model else {}))
+                            **({f"{provider}_model": model} if model and provider != "mock" else {}))
         db.init_db(settings.database_path)
         conn = db.connect(settings.database_path)
         repo = db.Repo(conn, db.create_tenant(conn, "Eval firm", ACCEPTED))
@@ -48,10 +50,18 @@ def run(provider: str, model: str | None = None) -> dict:
         runner = WorkflowRunner(build_llm(settings), repo, settings, today=lambda: EVAL_TODAY)
         checks = passed = 0
         failures = []
-        for line in CASES.read_text().splitlines():
+        errors = []  # runs the automation could not finish, with the last error from the step trace
+        for n, line in enumerate(CASES.read_text().splitlines()):
             case = json.loads(line)
-            result = runner.run(repo.create_intake(case["text"], {}))
+            if n and delay:
+                time.sleep(delay)  # stay under a provider's per-minute limit
+            intake_id = repo.create_intake(case["text"], {})
+            result = runner.run(intake_id)
             got = observed(result) if result else {}
+            if result is None:
+                steps = repo.runs_with_traces(intake_id)[-1]["steps"]
+                errors.append({"case": case["id"], "error": next(
+                    (f"{s['step']}: {s['error']}" for s in reversed(steps) if s["error"]), "unknown")})
             for field, want in case["expect"].items():
                 checks += 1
                 if got.get(field) == want:
@@ -59,17 +69,18 @@ def run(provider: str, model: str | None = None) -> dict:
                 else:
                     failures.append({"case": case["id"], "field": field, "want": want, "got": got.get(field)})
         conn.close()
-    return {"provider": provider, "checks": checks, "passed": passed,
-            "accuracy": round(passed / checks, 3), "failures": failures}
+    return {"provider": provider, "model": runner.llm.model, "checks": checks, "passed": passed,
+            "accuracy": round(passed / checks, 3), "failures": failures, "errors": errors}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--provider", default="mock", choices=["mock", "anthropic"])
+    parser.add_argument("--provider", default="mock", choices=["mock", "anthropic", "gemini"])
     parser.add_argument("--model", default=None)
+    parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait between cases")
     parser.add_argument("--threshold", type=float, default=0.9)
     args = parser.parse_args()
-    report = run(args.provider, args.model)
+    report = run(args.provider, args.model, args.delay)
     print(json.dumps(report, indent=2))
     sys.exit(0 if report["accuracy"] >= args.threshold else 1)
 

@@ -13,6 +13,10 @@ def build_llm(settings: Settings) -> LLMClient:
         from .anthropic_client import AnthropicLLM
 
         return AnthropicLLM(model=settings.anthropic_model)
+    if settings.llm_provider == "gemini":
+        from .gemini_client import GeminiLLM
+
+        return GeminiLLM(model=settings.gemini_model, thinking_level=settings.gemini_thinking_level or None)
     raise ValueError(f"unknown LLM_PROVIDER: {settings.llm_provider}")
 
 
